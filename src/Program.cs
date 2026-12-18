@@ -3,7 +3,7 @@ using System.Diagnostics;
 // deskface            the watchdog: keeps the face running, one per sign-in
 // deskface --face PID the face itself (started by the watchdog, which is PID)
 // deskface --stop     ends both
-// deskface --shots D  draws every scene to D as .bmp, without a panel
+// deskface --shots D  draws every scene to D as .png, without a panel
 static class Program
 {
     const string StopName = @"Local\deskface.stop", BeatName = @"Local\deskface.beat";

@@ -3,7 +3,8 @@ using System.Text;
 using System.Text.Json;
 
 enum Mood { Needs, Failed, Done, Working } // most urgent first
-record Session(string Id, string Project, Mood Mood, string? Reason);
+/// Name is the chat's title. Age is the seconds since its state last changed. Host is empty for this machine.
+record Session(string Id, string Project, Mood Mood, string? Reason, string Name, double Age, string Host = "", bool Background = false);
 
 /// Every live Claude Code session here and on the hosts in hosts.txt, from the status files Claude Code keeps in
 /// ~/.claude/sessions. The files are undocumented (`claude agents --json` is the documented view of the same
@@ -16,13 +17,14 @@ sealed class Sessions : IDisposable
         var path = Path.Combine(Log.Folder, "hosts.txt");
         return File.Exists(path) ? File.ReadAllLines(path).Select(l => l.Trim()).Where(l => l != "" && l[0] is not ('#' or '-')).Distinct().ToArray() : [];
     }
-    static readonly TimeSpan Fresh = TimeSpan.FromMinutes(10); // how long a finished turn is shown
+    static readonly TimeSpan Fresh = TimeSpan.FromHours(2); // how long a finished turn stays in the list
 
-    record Raw(string Id, string Cwd, string? Status, string? WaitingFor, double Since, string? Outcome)
+    /// Since is on this machine's clock; Skew is what was added to the other machine's to get there.
+    record Raw(string Id, string Cwd, string? Name, string? Kind, string? Status, string? WaitingFor, double Since, string? Outcome, double Skew = 0)
     {
-        public bool Idle => Status is not ("busy" or "waiting");
+        public bool Idle => Status is not ("busy" or "waiting") || WaitingFor == "dialog open"; // that is the user busy in a menu
         public bool Recent => Millis() - Since < Fresh.TotalMilliseconds;
-        public string Turn => Id + Since;
+        public string Turn => Id + Math.Round(Since - Skew); // in the machine's own time: the skew is measured anew on every connection
     }
 
     readonly Dictionary<string, List<Raw>> byHost = [];
@@ -31,18 +33,25 @@ sealed class Sessions : IDisposable
     readonly string home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
     volatile bool closing;
 
+    /// This one and the hosts.
+    public readonly int Machines;
+
     public Sessions()
     {
+        var hosts = Hosts();
+        Machines = hosts.Length + 1;
         Start(() => { while (!closing) { Set("", ReadLocal()); Thread.Sleep(500); } });
-        foreach (var host in Hosts()) Start(() => Follow(host));
+        foreach (var host in hosts) Start(() => Follow(host));
     }
     static void Start(Action work) => new Thread(() => work()) { IsBackground = true }.Start();
 
-    /// What to show, most urgent first, and how many hosts are out of reach.
-    public (List<Session> Sessions, int Down) Now()
+    /// What to show, most urgent first, and the hosts that are out of reach.
+    public (List<Session> Sessions, List<string> Down) Now()
     {
         lock (byHost)
-            return (byHost.SelectMany(h => h.Value).Select(Judge).OfType<Session>().OrderBy(s => s.Mood).ThenBy(s => s.Id).ToList(), down.Count);
+            return (byHost.SelectMany(h => h.Value.Select(r => Judge(h.Key, r))).OfType<Session>()
+                // A chat open in two terminals is one chat, and the terminal that runs the turn speaks for it.
+                .GroupBy(s => s.Id).Select(g => g.MinBy(s => s.Mood switch { Mood.Needs => 0, Mood.Working => 1, _ => 2 + (int)s.Mood })!).OrderBy(s => s.Mood).ThenBy(s => s.Mood == Mood.Working ? 0 : s.Age).ThenBy(s => s.Id).ToList(), down.Order().ToList());
     }
 
     /// "Got it": turns that have finished or failed by now are not shown again.
@@ -52,12 +61,14 @@ sealed class Sessions : IDisposable
             foreach (var r in byHost.SelectMany(h => h.Value).Where(r => r.Idle)) dismissed.Add(r.Turn);
     }
 
-    Session? Judge(Raw r)
+    Session? Judge(string host, Raw r)
     {
         var project = r.Cwd.TrimEnd('/', '\\').Split('/', '\\')[^1];
-        if (r.Status == "busy") return new(r.Id, project, Mood.Working, null);
-        if (r.Status == "waiting")
-            return new(r.Id, project, Mood.Needs, r.WaitingFor switch
+        var name = new string((r.Name ?? "").Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim();
+        Session Is(Mood mood, string? reason = null) => new(r.Id, project, mood, reason, name, Math.Max(0, (Millis() - r.Since) / 1000), host, r.Kind == "bg");
+        if (r.Status == "busy") return Is(Mood.Working);
+        if (!r.Idle)
+            return Is(Mood.Needs, r.WaitingFor switch
             {
                 "permission prompt" or "sandbox request" => "permission?",
                 "input needed" => "question?",
@@ -66,8 +77,8 @@ sealed class Sessions : IDisposable
         if (!r.Recent || dismissed.Contains(r.Turn)) return null;
         return r.Outcome switch
         {
-            "ok" => new(r.Id, project, Mood.Done, null),
-            "failed" => new(r.Id, project, Mood.Failed, "API error"),
+            "ok" => Is(Mood.Done),
+            "failed" => Is(Mood.Failed, "API error"),
             _ => null, // interrupted by hand, or nothing asked yet
         };
     }
@@ -76,7 +87,7 @@ sealed class Sessions : IDisposable
     void Set(string host, List<Raw> found) { lock (byHost) byHost[host] = found; }
 
     static Raw Parse(JsonElement s, string id, double since) =>
-        new(s.GetProperty(id).GetString()!, s.GetProperty("cwd").GetString()!, Text(s, "status"), Text(s, "waitingFor"), since, Text(s, "outcome"));
+        new(s.GetProperty(id).GetString()!, s.GetProperty("cwd").GetString()!, Text(s, "name"), Text(s, "kind"), Text(s, "status"), Text(s, "waitingFor"), since, Text(s, "outcome"));
     static string? Text(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
     static double Number(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : 0;
     static bool True(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
@@ -95,7 +106,13 @@ sealed class Sessions : IDisposable
                 var s = doc.RootElement;
                 if (!Alive(s.GetProperty("pid").GetInt32(), Number(s, "startedAt"))) continue;
                 var raw = Parse(s, "sessionId", Number(s, "statusUpdatedAt"));
-                found.Add(raw.Idle && raw.Recent ? raw with { Outcome = Outcome(raw.Id) } : raw);
+                if (raw.Idle && raw.Recent)
+                {
+                    // Opening a chat also makes it idle just now, so the time comes from its last turn.
+                    var (how, at) = Outcome(raw.Id);
+                    raw = raw with { Outcome = how, Since = at };
+                }
+                found.Add(raw);
             }
             catch (Exception e) when (e is IOException or JsonException or KeyNotFoundException or UnauthorizedAccessException) { } // mid-write: next time
         }
@@ -114,7 +131,7 @@ sealed class Sessions : IDisposable
         catch (System.ComponentModel.Win32Exception) { return true; } // not ours to inspect, but there
     }
 
-    static string ReadShared(string path, int tail)
+    static string ReadShared(string path, long tail)
     {
         using var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         f.Seek(Math.Max(0, f.Length - tail), SeekOrigin.Begin);
@@ -122,12 +139,14 @@ sealed class Sessions : IDisposable
         return reader.ReadToEnd();
     }
 
-    /// How the last turn ended. Mirrors outcome() in watch.py.
-    string Outcome(string id)
+    /// How the last turn ended and when. Mirrors outcome() in watch.py.
+    (string, double) Outcome(string id)
     {
         var path = Directory.GetDirectories(Path.Combine(home, "projects")).Select(d => Path.Combine(d, id + ".jsonl")).FirstOrDefault(File.Exists);
-        if (path is null) return "none";
-        foreach (var line in Enumerable.Reverse(ReadShared(path, 262_144).Split('\n')))
+        if (path is null) return ("none", 0);
+        // One large record after the last reply can fill the usual tail, so look further back before giving up.
+        foreach (var tail in new long[] { 262_144, 4_194_304 })
+        foreach (var line in Enumerable.Reverse(ReadShared(path, tail).Split('\n')))
         {
             try
             {
@@ -135,12 +154,14 @@ sealed class Sessions : IDisposable
                 var e = doc.RootElement;
                 var type = Text(e, "type");
                 if (True(e, "isSidechain") || type is not ("user" or "assistant")) continue;
-                if (True(e, "isApiErrorMessage")) return "failed";
-                return type == "user" && line.Contains("[Request interrupted by user") ? "interrupted" : "ok";
+                if (True(e, "isMeta") || line.Contains("<command-name>") || line.Contains("<local-command-")) continue; // a slash command, not a turn
+                var at = e.GetProperty("timestamp").GetDateTimeOffset().ToUnixTimeMilliseconds();
+                if (True(e, "isApiErrorMessage")) return ("failed", at);
+                return (type == "assistant" ? "ok" : line.Contains("[Request interrupted by user") ? "interrupted" : "none", at);
             }
             catch (JsonException) { }
         }
-        return "none";
+        return ("none", 0);
     }
 
     // ---- the others, over ssh ----
@@ -198,7 +219,7 @@ sealed class Sessions : IDisposable
                 lock (byHost) down.Remove(host);
                 Log.Write($"{host}: connected");
             }
-            Set(host, doc.RootElement.GetProperty("sessions").EnumerateArray().Select(s => Parse(s, "id", Number(s, "since") + skew.Value)).ToList());
+            Set(host, doc.RootElement.GetProperty("sessions").EnumerateArray().Select(s => Parse(s, "id", Number(s, "since") + skew.Value) with { Skew = skew.Value }).ToList());
         }
     }
 

@@ -7,12 +7,12 @@ sealed unsafe class Panel(Sessions sessions, Func<bool> keepGoing)
     const string HardwareId = "DRS2555";
 
     static Panel? self;
-    readonly Canvas canvas = new();
-    readonly Face face = new();
-    readonly uint[] pixels = new uint[Canvas.W * Canvas.H];
+    static readonly long started = System.Diagnostics.Stopwatch.GetTimestamp();
+    readonly Face face = new(sessions.Machines);
+    Stage? stage;
     nint window;
     RECT place;
-    bool present, dirty;
+    bool present, dirty, hurry;
     int tick;
 
     public void Run()
@@ -38,10 +38,25 @@ sealed unsafe class Panel(Sessions sessions, Func<bool> keepGoing)
             if (!keepGoing()) { PostQuitMessage(0); return; }
             Settle();
         }
-        if (!present) return;
-        var (list, down) = sessions.Now();
-        var dark = face.Draw(canvas, list, down, Environment.TickCount64 / 1000.0);
-        if (canvas.CopyTo(pixels, dark) || dirty) { dirty = false; Paint(); }
+        if (!present || place.Width <= 0 || place.Height <= 0) return;
+        if (stage is null || stage.Width != place.Width || stage.Height != place.Height)
+        {
+            stage?.Dispose();
+            stage = new Stage(place.Width, place.Height);
+            (dirty, hurry) = (true, true);
+        }
+        // A fine clock, for the glints to move evenly. The list itself is read ten times a second.
+        var now = 1000 + System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
+        Frame? frame = null;
+        if (hurry || tick % 3 == 0)
+        {
+            var (list, down) = sessions.Now();
+            frame = face.Draw(list, down, now);
+            hurry = frame.Hurry;
+        }
+        var changed = stage.Step(frame, now);
+        if (dirty) { dirty = false; Paint(0, stage.Height); }
+        else foreach (var (y, rows) in changed) Paint(y, rows);
     }
 
     void Settle()
@@ -96,15 +111,12 @@ sealed unsafe class Panel(Sessions sessions, Func<bool> keepGoing)
         return 1;
     }
 
-    void Paint()
+    /// Puts some rows of the picture on the glass.
+    void Paint(int y, int rows)
     {
         var dc = GetDC(window);
-        // Whole steps keep every pixel square.
-        var scale = Math.Max(1, Math.Min(place.Width / Canvas.W, place.Height / Canvas.H));
-        int w = Canvas.W * scale, h = Canvas.H * scale, x = (place.Width - w) / 2, y = (place.Height - h) / 2;
-        if (x > 0 || y > 0) PatBlt(dc, 0, 0, place.Width, place.Height, 0x42);
-        var info = new BITMAPINFOHEADER { size = 40, width = Canvas.W, height = -Canvas.H, planes = 1, bits = 32 };
-        fixed (uint* p = pixels) StretchDIBits(dc, x, y, w, h, 0, 0, Canvas.W, Canvas.H, p, &info, 0, 0x00CC0020);
+        var info = new BITMAPINFOHEADER { size = 40, width = stage!.Width, height = -rows, planes = 1, bits = 32 };
+        StretchDIBits(dc, 0, y, stage.Width, rows, 0, 0, stage.Width, rows, stage.Shown + (long)y * stage.Width, &info, 0, 0x00CC0020);
         ReleaseDC(window, dc);
     }
 
@@ -166,6 +178,5 @@ sealed unsafe class Panel(Sessions sessions, Func<bool> keepGoing)
     [DllImport(User)] static extern int EnumDisplaySettingsW(char* d, int m, DEVMODE* o);
     [DllImport(User)] static extern nint GetDC(nint h);
     [DllImport(User)] static extern int ReleaseDC(nint h, nint dc);
-    [DllImport(Gdi)] static extern int PatBlt(nint dc, int x, int y, int w, int h, uint op);
     [DllImport(Gdi)] static extern int StretchDIBits(nint dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, void* b, BITMAPINFOHEADER* i, uint u, uint op);
 }

@@ -1,354 +1,465 @@
-/// What the face is doing. Each number glides to its new value, so one expression melts into the next.
-record struct Pose(double EyeW, double EyeH, double LookX, double LookY, double Brow, double Smile, double MouthW, double Open, double Y)
+/// One thing to draw: a filled box, or text set from X on the baseline Y and cut with an ellipsis after W, if W is set.
+readonly record struct Op(float X, float Y, float W, float H, uint Colour, string? Text = null, Font? Font = null);
+
+/// A screenful. Ops are the still picture; Glints are the rules that a light travels along, for a chat at work.
+sealed class Frame
 {
-    public static Pose Glide(Pose a, Pose b, double k)
+    public uint Ground = Face.Black;
+    public readonly List<Op> Ops = [];
+    public readonly List<(float Y, double Lag)> Glints = [];
+    public double Fade = 0.3; // seconds to melt into this picture from the last one
+    public bool Hurry;        // changing with every frame, for now
+
+    public int Key()
     {
-        double To(double x, double y) => x + (y - x) * k;
-        return new(To(a.EyeW, b.EyeW), To(a.EyeH, b.EyeH), To(a.LookX, b.LookX), To(a.LookY, b.LookY), To(a.Brow, b.Brow),
-            To(a.Smile, b.Smile), To(a.MouthW, b.MouthW), To(a.Open, b.Open), To(a.Y, b.Y));
+        var hash = new HashCode();
+        hash.Add(Ground);
+        foreach (var o in Ops) hash.Add(o);
+        return hash.ToHashCode();
     }
 }
 
-/// Draws the most urgent mood as a Mac window: the project in the title bar, the face, and a line about it below.
-sealed class Face
+/// What the panel says, all of it in type. The usual screen lists the chats: those at work large and bright, those
+/// that are over small and grey. A chat that needs you turns the top of the list orange, and takes the whole
+/// screen when it happens, as does one that fails or finishes after real work.
+sealed class Face(int machines)
 {
-    const double ToastersAfter = 20; // seconds asleep
-    const double Turn = 4;           // seconds each, when several sessions share the top mood
-    const int Bar = 24, Floor = 137, Icon = 22;
+    public const uint Black = 0xFF100F0D;
+    const uint Ink = 0xFFF1ECE2, Ink2 = 0xFFB9B3A7, Ink3 = 0xFF8B867C, Ink4 = 0xFF57534C, Rule = 0xFF2C2A26;
+    const uint Signal = 0xFFFF5A1F, Dark = 0xFF160A04, Dark2 = 0xD9160A04, Dark3 = 0xA6160A04; // the darks sit on the signal
+    const float L = 48, R = 912, Floor = 614, Line = 54;
+    const float Near = 40; // two rules closer than this, with nothing between them, are one too many
 
-    enum Eyes { Open, Glad, Shut, Crossed }
+    /// Began: when it started working. News: when something worth the whole screen happened. Seen: last time it was there.
+    record struct Chapter(Mood Mood, double Began, double News, double Seen);
+    readonly Dictionary<string, Chapter> chapters = [];
+    Frame f = null!;
 
-    Canvas c = null!;
-    Mood? mood;
-    HashSet<string> known = [];
-    int first;
-    double since = -1, last; // since: when the mood began or another session joined it
-    Pose? pose;
-
-    /// Returns true for a dark screen.
-    public bool Draw(Canvas canvas, List<Session> sessions, int down, double now)
+    public Frame Draw(List<Session> sessions, List<string> down, double now)
     {
-        c = canvas;
-        c.Clear();
-        Mood? top = sessions.Count > 0 ? sessions.Min(x => x.Mood) : null;
-        var group = sessions.Where(x => x.Mood == top).ToList();
-        var joined = group.FindIndex(x => !known.Contains(x.Id));
-        if (since < 0 || top != mood || joined >= 0) { since = now; first = Math.Max(0, joined); } // the newcomer is shown first
-        mood = top;
-        known = group.Select(x => x.Id).ToHashSet();
-        var s = now - since;
-        var step = Math.Clamp(now - last, 0, 0.2);
-        last = now;
+        f = new Frame();
+        // Kept a little while, for a chat that drops out for a moment between working and done. Forgotten before the
+        // chats are followed, so that what happened while nobody looked (the panel unplugged) is not news.
+        foreach (var (id, chapter) in chapters) if (now - chapter.Seen > 15) chapters.Remove(id);
+        foreach (var x in sessions) Follow(x, now);
 
-        if (group.Count == 0)
-        {
-            var dark = Asleep(s, step);
-            Macs(sessions, null, down, 0, now);
-            return dark;
-        }
-        var session = group[(first + (int)(s / Turn)) % group.Count];
-        switch (top)
-        {
-            case Mood.Needs: Needs(s, step); break;
-            case Mood.Failed: Failed(s, step); break;
-            case Mood.Done: Done(s, step); break;
-            default: Working(s, step); break;
-        }
-        Title(session.Project);
-        var text = session.Mood switch { Mood.Needs => session.Reason ?? "needs you", Mood.Failed => session.Reason ?? "failed", Mood.Done => "all done", _ => "working" };
-        var room = Canvas.W - 9 - 24 - Canvas.Width(text) - (session.Mood is Mood.Working or Mood.Failed ? Icon : 0);
-        Caption(session.Mood, text, s, Macs(sessions, session, down, room, now));
-        // A question flashes on arrival, then twice every ten seconds. Rests dark.
-        return top == Mood.Needs && (s < 3 ? (int)(s * 4) % 2 == 0 : !(s % 10 < 0.8 && (int)(s * 5) % 2 == 1));
+        if (sessions.Count == 0) Idle(down);
+        else if (Interruption(sessions, now) is { } news) Moment(news, now);
+        else if (sessions is [{ Mood: Mood.Working } only] && down.Count == 0) Alone(only, now);
+        else List(sessions, down, now);
+        return f;
     }
 
-    // ---- the window ----
-    void Title(string project)
+    /// Only what is seen to happen is news: a chat that is already over when it turns up was just opened.
+    void Follow(Session x, double now)
     {
-        c.Rect(0, 0, Canvas.W, Bar, false);
-        for (var y = 5; y <= 20; y += 3) c.Rect(7, y, Canvas.W - 14, 1);
-        c.Rect(0, Bar, Canvas.W, 2);
-        var name = Canvas.Shorten(project, Canvas.W - 44);
-        var w = Canvas.Width(name);
-        var left = (Canvas.W - w) / 2;
-        c.Rect(left - 7, 2, w + 14, Bar - 3, false);
-        c.Text(name, left, 5);
+        const double Old = -1000, LongEnough = 60; // a turn shorter than this was answered while you watched
+        static bool Running(Mood m) => m is Mood.Working or Mood.Needs;
+        if (chapters.TryGetValue(x.Id, out var was) && was.Mood == x.Mood) { chapters[x.Id] = was with { Seen = now }; return; }
+        var ran = was.Seen > 0 && Running(was.Mood);
+        var news = x.Mood switch
+        {
+            Mood.Needs => was.Seen > 0 || x.Age < 30,
+            Mood.Failed => ran,
+            Mood.Done => ran && now - was.Began >= LongEnough,
+            _ => false,
+        };
+        chapters[x.Id] = new(x.Mood, ran ? was.Began : now - x.Age, news ? now : now + Old, now);
     }
 
-    /// A small Mac for each session when there are several, and a dotted one for each machine out of reach. Returns their left edge.
-    int Macs(List<Session> sessions, Session? current, int down, int room, double now)
+    /// The chat that gets the whole screen now, if any.
+    Session? Interruption(List<Session> sessions, double now)
     {
-        var lift = sessions.Count < 2 ? 0 : 20; // the dotted ones move up when the row is taken
-        var x = Canvas.W - 9;
-        for (var i = 0; i < down; i++)
+        bool Due(Session x)
         {
-            x -= 16;
-            for (var j = 0; j < Art.Mac.Length; j++)
-                for (var k = 0; k < Art.Mac[j].Length; k++)
-                    if (Art.Mac[j][k] == '#' && (j + k) % 2 == 0 && !(j is > 1 and < 9 && k is > 1 and < 11)) c.Dot(x + k, Floor + 1 - lift + j);
-        }
-        if (sessions.Count < 2) return x;
-        x = Canvas.W - 9;
-        string More(int n) => n < sessions.Count ? "+" + Math.Min(99, sessions.Count - n) : "";
-        int fit = Math.Min(6, sessions.Count);
-        while (fit > 1 && fit * 16 + (fit < sessions.Count ? Canvas.Width(More(fit)) + 5 : 0) > room) fit--;
-        foreach (var session in sessions.Take(fit).Reverse())
-        {
-            x -= 16;
-            var y = Floor + (session == current ? -1 : 1); // the one being shown stands up
-            c.Sprite(Art.Mac, x, y);
-            if (session.Mood == Mood.Working)
+            var s = now - chapters[x.Id].News;
+            return x.Mood switch
             {
-                var typed = (int)(now * 7 + x) % 16; // three lines of text, then again
-                for (var n = 0; n < typed; n++) if (n % 5 < 5 - n / 5 % 2) c.Dot(x + 4 + n % 5, y + 3 + n / 5 * 2);
-            }
-            else c.Sprite(session.Mood switch { Mood.Needs => Art.Alert, Mood.Failed => Art.Sad, _ => Art.Happy }, x + 3, y + 3);
+                Mood.Needs => s < 20 || s % 30 < 10, // keeps coming back until it is answered
+                Mood.Failed => s < 10,
+                Mood.Done => s < 7,
+                _ => false,
+            };
         }
-        if (fit < sessions.Count)
+        return sessions.Where(Due).OrderBy(x => x.Mood).ThenByDescending(x => chapters[x.Id].News).FirstOrDefault();
+    }
+
+    // ---- the whole screen for one chat ----
+    void Moment(Session x, double now)
+    {
+        var chapter = chapters[x.Id];
+        var s = now - chapter.News;
+        switch (x.Mood)
         {
-            x -= Canvas.Width(More(fit)) + 5;
-            c.Text(More(fit), x, Floor);
+            case Mood.Needs:
+                // Two swells of light as it arrives, for the corner of your eye.
+                var swell = s is > 0.4 and < 1.6 ? Math.Pow(Math.Sin((s - 0.4) / 0.6 * Math.PI), 2) : 0;
+                f.Hurry = s is > 0.3 and < 1.7;
+                if (f.Hurry) f.Fade = 0;
+                Hero(x, Mix(Signal, 0xFFFFD2B4, swell * 0.85), 700, Dark, x.Reason ?? "needs you", "", Dark, Dark, Dark, Dark2, Dark3, "waiting " + Lasted(x.Age, true));
+                break;
+            case Mood.Failed:
+                Hero(x, Black, 700, Ink, x.Reason ?? "failed", "", Signal, Signal, Ink4, Ink2, Ink3, "failed " + Ago(x.Age));
+                break;
+            default:
+                Hero(x, Black, 300, Ink, "done", "", Ink3, Ink3, Ink4, Ink2, Ink3, "took " + Lasted(Math.Max(0, now - x.Age - chapter.Began)));
+                break;
         }
+    }
+
+    /// The only chat there is, at work.
+    void Alone(Session x, double now)
+    {
+        var (count, unit) = Span(now - chapters[x.Id].Began);
+        Hero(x, Black, 700, Ink, count, unit, Ink, Ink3, Ink4, Ink2, Ink3, "working");
+        f.Glints.Add((486, 0));
+    }
+
+    void Hero(Session x, uint ground, int weight, uint who, string what, string unit, uint whatColour, uint unitColour, uint rule, uint title, uint meta, string state)
+    {
+        const float Big = 140, Hang = 0.07f * Big;
+        f.Ground = ground;
+        Name(x.Project, weight, Big, who, L - Hang, 133, R - L + Hang);
+        var light = Fit(what + unit, 300, Big, R - L + Hang);
+        var end = L - Hang + Put(what, light, whatColour, L - Hang, 269, R - L + Hang);
+        Put(unit, light, unitColour, end, 269);
+
+        f.Ops.Add(new(L, 486, R - L, 2, rule));
+        var small = Type.Get(300, 44);
+        var right = PutRight(state, small, meta, 596);
+        Put(x.Name, Type.Get(400, 44), title, L - 2, 542, R - L + 2);
+        Put(Where(x, "this PC"), small, meta, L - 2, 596, right - 40 - L);
+    }
+
+    // ---- the list ----
+    void List(List<Session> sessions, List<string> down, double now)
+    {
+        var asks = sessions.Where(x => x.Mood == Mood.Needs).OrderByDescending(x => chapters[x.Id].News).ToList();
+        // Longest at work first, so a row keeps its place while the others come and go.
+        var live = asks.Skip(1).Concat(sessions.Where(x => x.Mood == Mood.Working).OrderBy(x => chapters[x.Id].Began)).ToList();
+        var past = sessions.Where(x => x.Mood is Mood.Failed or Mood.Done).OrderBy(x => x.Mood).ThenBy(x => x.Age).ToList();
+        float top = 20;
+        if (asks.Count > 0) { Band(asks[0]); top = 318; }
+
+        if (live.Count == 0) { Rest(past, down, top, now); return; }
+
+        // The fewer there are, the larger: one alone leads the screen, two are large, a crowd gets one line each.
+        var lead = live.Count == 1 && top == 20;
+        var large = live.Count <= 2 && top == 20;
+        float height = large ? 170 : 124, y = top;
+        var twoLines = lead || top + live.Count * (height + 2) - 2 + (past.Count > 0 || down.Count > 0 ? Line : 0) <= Floor;
+        var spare = Math.Min(2, past.Count + (down.Count > 0 ? 1 : 0)); // lines kept free under a crowd
+        if (!twoLines && live.Count > (int)((Floor - top) / Line) - spare) spare = Math.Max(spare, 1); // one to count the rest on
+        var shown = twoLines ? live.Count : Math.Clamp((int)((Floor - top) / Line) - spare, 1, live.Count);
+        var end = lead ? 362 : top + shown * (twoLines ? height + 2 : Line);
+
+        // What is over, and anything else to say, in single lines up from the bottom.
+        var room = (int)((Floor - end + 2) / Line);
+        var foot = down.Count > 0 || shown < live.Count || past.Count > room;
+        var fit = Math.Clamp(room - (foot ? 1 : 0), 0, past.Count);
+        var column = Column((twoLines ? [] : live.Take(shown)).Concat(past.Take(fit)));
+
+        for (var i = 0; i < shown; i++)
+        {
+            if (lead) y = Lead(live[i], now);
+            else if (twoLines) y = Two(live[i], y, large, now);
+            else
+            {
+                One(live[i], y, column, now);
+                y += Line - 2;
+            }
+            if (live[i].Mood == Mood.Working) f.Glints.Add((y, i * 1.2)); // one after another down the list
+            Ruled(y, Rule);
+            y += 2;
+        }
+        // What is over takes two lines each as well, if all of it fits that way.
+        if (twoLines && past.Count > 0 && end + past.Count * 126 - 2 + (foot ? Line : 0) <= Floor)
+        {
+            var from = Floor - (past.Count * 126 - 2) - (foot ? Line : 0);
+            if (from - y >= Near) Ruled(from - 2, Ink4);
+            for (var i = 0; i < past.Count; i++)
+            {
+                if (i > 0) { Ruled(from, Rule); from += 2; }
+                from = Two(past[i], from, false, now);
+            }
+            if (foot) Foot(from, Rule, down, "");
+            return;
+        }
+        if (room < 1) return;
+        var at = Floor - (fit + (foot ? 1 : 0)) * Line;
+        var joined = at - y < Near; // the rule under the last row above already does the work
+        for (var i = 0; i < fit; i++)
+        {
+            if (i > 0 || !joined) Ruled(at, i == 0 ? Ink4 : Rule);
+            One(past[i], at + 2, column, now);
+            at += Line;
+        }
+        if (!foot) return;
+        var more = string.Join(", ", new[] { shown < live.Count ? $"+{live.Count - shown} more at work" : "", past.Count > fit ? $"+{past.Count - fit} earlier" : "" }.Where(part => part != ""));
+        Foot(at, fit > 0 ? Rule : joined ? 0 : Ink4, down, more);
+    }
+
+    /// The one chat at work, with others to list under it. Returns where it ends.
+    float Lead(Session x, double now)
+    {
+        const float Big = 140, Hang = 0.07f * Big;
+        Font light = Type.Get(300, Big), text = Type.Get(300, 44);
+        var (count, unit) = Span(now - chapters[x.Id].Began);
+        Name(x.Project, 700, Big, Ink, L - Hang, 133, R - L + Hang);
+        Put(unit, light, Ink3, L - Hang + Put(count, light, Ink, L - Hang, 269), 269);
+        var where = Where(x, "");
+        var right = where == "" ? R + 40 : PutRight(where, text, Ink3, 335);
+        Put(x.Name, text, Ink2, L - 2, 335, right - 40 - L);
+        return 360;
+    }
+
+    /// Nothing at work: what is over gets the room, and stays grey.
+    void Rest(List<Session> past, List<string> down, float top, double now)
+    {
+        var large = past.Count <= 2 && top == 20;
+        float height = large ? 170 : 124, y = top;
+        // Rows from the top as far as they go, then a line for whatever is left to say.
+        var shown = Math.Min(past.Count, (int)((Floor - top + 2) / (height + 2)));
+        var foot = down.Count > 0 || shown < past.Count;
+        if (foot) shown = Math.Min(shown, (int)((Floor - Line - top + 2) / (height + 2)));
+        for (var i = 0; i < shown; i++)
+        {
+            if (i > 0) { Ruled(y, Rule); y += 2; }
+            y = Two(past[i], y, large, now);
+        }
+        if (foot) Foot(Floor - Line, Rule, down, shown < past.Count ? $"+{past.Count - shown} earlier" : "");
+    }
+
+    /// The chat that needs you, across the top of the list.
+    void Band(Session x)
+    {
+        const float Big = 104, Hang = 0.065f * Big;
+        f.Ops.Add(new(0, 0, Surface.W, 300, Signal));
+        var light = Type.Get(300, Big);
+        var (count, unit) = Wait(x.Age);
+        var time = Time(count, unit, light, Dark, Dark3, 99);
+        Name(x.Project, 700, Big, Dark, L - Hang, 99, time - 40 - L + Hang);
+        var what = x.Reason ?? "needs you";
+        Put(what, Fit(what, 300, Big, R - L + Hang), Dark, L - Hang, 201, R - L + Hang);
+        var where = Where(x, "");
+        var right = where == "" ? R + 40 : PutRight(where, Type.Get(300, 44), Dark3, 265);
+        Put(x.Name, Type.Get(400, 44), Dark2, L - 2, 265, right - 40 - L);
+    }
+
+    /// A chat on two lines: project and time, then title and machine. Returns where it ends.
+    float Two(Session x, float top, bool large, double now)
+    {
+        float big = large ? 78 : 58, small = large ? 44 : 34;
+        var (first, second) = large ? (top + 14 + 4, top + 100 + 3) : (top + 9 + 2, top + 71 + 3);
+        Font light = Type.Get(300, big), text = Type.Get(300, small);
+        var running = x.Mood is Mood.Working or Mood.Needs;
+        float y = first + light.Rise, time;
+        if (running)
+        {
+            var (count, unit) = x.Mood == Mood.Needs ? Wait(x.Age) : Span(now - chapters[x.Id].Began);
+            time = Time(count, unit, light, Ink, Ink3, y);
+        }
+        else time = PutRight(Ago(x.Age), light, Ink3, y);
+        var (weight, colour) = running ? (700, Ink) : x.Mood == Mood.Failed ? (600, Ink) : (400, Ink2);
+        Name(x.Project, weight, big, colour, L - 0.065f * big, y, time - 40 - L);
+
+        y = second + text.Rise;
+        var where = Where(x, "");
+        var right = where == "" ? R + 40 : PutRight(where, text, Ink3, y);
+        var reason = x.Mood is Mood.Needs or Mood.Failed ? x.Reason ?? "" : "";
+        Run(L - 0.05f * small, y, right - 40 - L, (reason, Type.Get(400, small), Signal), (reason != "" && x.Name != "" ? "  " + x.Name : x.Name, text, running ? Ink2 : Ink3));
+        return top + (large ? 170 : 124);
+    }
+
+    /// A chat on one line: project, what there is to say about it, time. The line is 52 high from top.
+    void One(Session x, float top, float column, double now)
+    {
+        Font name = Type.Get(300, 44), text = Type.Get(300, 34), strong = Type.Get(400, 34);
+        var y = top + 4 + name.Rise;
+        var running = x.Mood is Mood.Working or Mood.Needs;
+        float time;
+        if (running)
+        {
+            var (count, unit) = x.Mood == Mood.Needs ? Wait(x.Age) : Span(now - chapters[x.Id].Began);
+            time = Time(count, unit, name, Ink, Ink3, y);
+        }
+        else time = PutRight(Ago(x.Age), name, x.Mood == Mood.Failed ? Ink2 : Ink3, y);
+        var (weight, colour) = running || x.Mood == Mood.Failed ? (600, Ink) : (400, Ink3);
+        var own = Math.Min(Type.Width(x.Project, Fit(x.Project, weight, 44, Long)), Long);
+        if (own > column + 2) column = own;
+        Name(x.Project, weight, 44, colour, L - 2, y, column + 2);
+
+        var reason = x.Mood is Mood.Needs or Mood.Failed ? x.Reason ?? "" : "";
+        var where = x.Background ? "background" : "";
+        if (x.Host != "") where += (where == "" ? "on " : " on ") + x.Host;
+        var grey = running ? Ink2 : Ink3;
+        var said = reason != "" || where != "";
+        Run(L + column + 26, y, time - 26 - (L + column + 26), (reason, strong, Signal), (reason != "" && where != "" ? " " + where : where, strong, grey),
+            (said && x.Name != "" ? " \u00b7 " + x.Name : x.Name, text, grey));
+    }
+
+    /// How wide the project names of some one-line rows run, so that what follows lines up.
+    /// A name longer than Usual takes its own room and leaves the others where they are.
+    const float Usual = 270, Long = 430;
+    static float Column(IEnumerable<Session> rows) =>
+        Math.Max(200, rows.Select(x => Type.Width(x.Project, Fit(x.Project, x.Mood == Mood.Done ? 400 : 600, 44, Usual))).Where(w => w <= Usual).DefaultIfEmpty(0).Max());
+
+    /// The last line: machines that are out of reach, and what did not fit.
+    void Foot(float top, uint rule, List<string> down, string more)
+    {
+        if (rule != 0) Ruled(top, rule);
+        Font text = Type.Get(300, 34), strong = Type.Get(400, 34);
+        var y = top + 2 + 8 + text.Rise;
+        var right = more == "" ? R + 26 : PutRight(more, text, Ink3, y);
+        if (down.Count > 0) Run(L - 1.5f, y, right - 26 - L, (string.Join(", ", down), strong, Ink2), (" out of reach", text, Ink3));
+    }
+
+    void Idle(List<string> down)
+    {
+        Font text = Type.Get(300, 34), strong = Type.Get(400, 34);
+        const float y = 597;
+        Put("No chats", text, Ink3, L - 1.5f, y);
+        if (down.Count == 0)
+        {
+            if (machines > 1) PutRight($"{machines} machines in reach", text, Ink3, y);
+            return;
+        }
+        var names = string.Join(", ", down);
+        var left = PutRight(" out of reach", text, Ink3, y);
+        var start = L - 1.5f + Type.Width("No chats", text) + 26;
+        Put(names, strong, Ink2, Math.Max(start, left - Type.Width(names, strong)), y, left - start);
+    }
+
+    // ---- setting type ----
+    /// The widest cut of the face that fits the room; the narrowest if none does.
+    static Font Fit(string s, int weight, float size, float room)
+    {
+        for (var width = 0; width < 2; width++)
+            if (Type.Width(s, Type.Get(weight, size, width)) <= room) return Type.Get(weight, size, width);
+        return Type.Get(weight, size, 2);
+    }
+
+    void Name(string s, int weight, float size, uint colour, float x, float y, float room) => Put(s, Fit(s, weight, size, room), colour, x, y, room);
+
+    /// Returns how much room it took.
+    float Put(string s, Font font, uint colour, float x, float y, float room = 0)
+    {
+        if (s.Length == 0) return 0;
+        var width = Type.Width(s, font);
+        var cut = room > 0 && width > room;
+        f.Ops.Add(new(x, y, cut ? room : 0, 0, colour, s, font));
+        return cut ? room : width;
+    }
+
+    /// Set against the right margin, a little into it so that the ink meets the rules. Returns its left edge.
+    float PutRight(string s, Font font, uint colour, float y)
+    {
+        var x = R + 0.05f * font.Size - Type.Width(s, font);
+        Put(s, font, colour, x, y);
         return x;
     }
 
-    void Caption(Mood mood, string text, double s, int macs)
+    /// A count and its unit against the right margin, the unit quieter. Returns the left edge.
+    float Time(string count, string unit, Font font, uint colour, uint quiet, float y)
     {
-        var icon = mood is Mood.Working or Mood.Failed ? Icon : 0;
-        var w = Canvas.Width(text) + icon;
-        var left = macs > Canvas.W - 10 ? (Canvas.W - w) / 2 : Math.Max(14, Math.Min((Canvas.W - w) / 2, (macs - w) / 2));
-        if (mood == Mood.Needs)
-        {
-            // Spoken: a balloon with its tail towards the mouth.
-            c.Round(left - 8, Floor - 4, w + 16, 23, 7);
-            for (var i = 0; i < 7; i++) c.Rect(Math.Min(112, left + w - 12) + i / 2, Floor - 5 - i, 9 - i, 1);
-            c.Text(text, left, Floor, false);
-            return;
-        }
-        c.Text(text, left + icon, Floor);
-        if (mood == Mood.Failed)
-        {
-            c.Sprite(Art.Bomb, left - 1, Floor - 2);
-            if (s % 0.4 < 0.2) foreach (var (a, b) in new[] { (13, 2), (15, 0), (16, 3), (12, 4) }) c.Dot(left - 1 + a, Floor - 2 + b);
-        }
-        if (mood == Mood.Working) Ball(left + 8, Floor + 7, s);
+        var x = R + 0.05f * font.Size - Type.Width(count + unit, font);
+        Put(unit, font, quiet, x + Put(count, font, colour, x, y), y);
+        return x;
     }
 
-    /// The old black and white beach ball.
-    void Ball(int x, int y, double s)
+    /// Pieces set one after another. When the room runs out the piece it happens in is cut and the rest dropped.
+    void Run(float x, float y, float room, params (string Text, Font Font, uint Colour)[] pieces)
     {
-        c.Disc(x, y, 8);
-        for (var j = -8; j < 8; j++)
-            for (var i = -8; i < 8; i++)
-            {
-                double a = i + .5, b = j + .5;
-                if (a * a + b * b < 43 && (int)Math.Floor((Math.Atan2(b, a) - s * 2.4) / (Math.PI / 2)) % 2 == 0) c.Dot(x + i, y + j, false);
-            }
-    }
-
-    // ---- the face ----
-    void Show(Pose target, double step, Eyes left, Eyes right, double speed = 14)
-    {
-        var p = pose is { } from ? Pose.Glide(from, target, 1 - Math.Exp(-step * speed)) : target;
-        pose = p;
-        Eye(80, left, p);
-        Eye(160, right, p);
-        double nx = 122 + p.LookX * 0.35, ny = 43 + p.Y + p.LookY * 0.35;
-        c.Line(nx, ny, nx, ny + 37, 6);
-        c.Line(nx, ny + 37, nx - 8, ny + 37, 6);
-        double mx = 120 + p.LookX * 0.2, my = 101 + p.Y;
-        if (p.Open > 0.25)
+        foreach (var (text, font, colour) in pieces)
         {
-            int w = (int)(p.MouthW * 2 + 4), h = (int)(22 * p.Open);
-            c.Round(mx - w / 2, my - h / 2, w, h, 12);
-            if (h > 11) c.Round(mx - w / 2 + 5, my - h / 2 + 5, w - 10, h - 10, 8, false);
-        }
-        else c.Curve(mx - p.MouthW, my - p.Smile * 7, mx, my + p.Smile * 13, mx + p.MouthW, my - p.Smile * 7, 6);
-    }
-
-    void Eye(int at, Eyes kind, Pose p)
-    {
-        double x = at + p.LookX, y = 54 + p.Y + p.LookY;
-        switch (kind)
-        {
-            case Eyes.Glad: c.Curve(x - 11, y + 5, x, y - 14, x + 11, y + 5, 6); return;
-            case Eyes.Shut: c.Curve(x - 11, y - 2, x, y + 11, x + 11, y - 2, 5); return;
-            case Eyes.Crossed: c.Line(x - 9, y - 9, x + 9, y + 9, 6); c.Line(x - 9, y + 9, x + 9, y - 9, 6); return;
-        }
-        int w = (int)Math.Round(p.EyeW), h = Math.Max(4, (int)Math.Round(p.EyeH));
-        c.Round(x - w / 2.0, y - h / 2.0, w, h, w > 10 ? 6 : 3);
-        if (w > 10 && h > 14) c.Round(x + w / 2.0 - 7, y - h / 2.0 + 4, 4, 6, 2, false); // a glint
-        if (p.Brow > 0.2)
-        {
-            var side = at < 120 ? -1 : 1;
-            var top = y - 16 - p.Brow * 4;
-            c.Curve(x - 10, top + (side < 0 ? 3 : 0), x, top - 4, x + 10, top + (side > 0 ? 3 : 0), 4);
+            if (text.Length == 0) continue;
+            if (room < font.Size * 2) return; // too little to say anything in
+            var took = Put(text, font, colour, x, y, room);
+            if (took >= room) return;
+            x += took;
+            room -= took;
         }
     }
 
-    // Closed for a moment every few seconds, with the odd double blink.
-    static bool Blinking(double t) => t % 4.3 < 0.12 || (t % 12.9 > 8.6 && t % 4.3 is > 0.3 and < 0.42);
+    void Ruled(float y, uint colour) => f.Ops.Add(new(L, y, R - L, 2, colour));
 
-    // ---- moods ----
-    void Working(double s, double step)
+    static string Where(Session x, string here)
     {
-        // Reads line by line down a page; now and then looks up at you.
-        double t = s % 21, line = t % 2.6;
-        var up = t > 18.2;
-        var x = up ? 0 : line < 2.2 ? Math.Floor(line / 2.2 * 6) * 4 - 10 : -10;
-        var y = up ? 0 : 1 + (int)(t / 2.6) % 4 * 2;
-        var blink = s > 1 && Blinking(s);
-        Show(new(8, blink ? 4 : up ? 22 : 18, x, y, up ? 0.6 : 0, up ? 0.7 : 0.12, up ? 24 : 17, 0, 0), step, Eyes.Open, Eyes.Open, blink ? 40 : 16);
-        if (t is > 8 and < 12.5) // tongue out: concentrating
-        {
-            var wag = (int)Math.Round(Math.Sin(s * 5));
-            c.Round(121 + x * 0.2 + wag, 100, 16, 18, 8);
-            c.Round(124 + x * 0.2 + wag, 100, 10, 15, 5, false);
-            c.Rect(128 + x * 0.2 + wag, 103, 2, 6);
-            c.Line(104 + x * 0.2, 101, 138 + x * 0.2, 101, 6);
-        }
+        var where = x.Host == "" ? here : x.Host;
+        return x.Background ? where == "" ? "background" : where + " \u00b7 background" : where;
     }
 
-    void Needs(double s, double step)
+    static (string Count, string Unit) Span(double seconds) =>
+        seconds < 60 ? ("<1", " min") : seconds < 3600 ? (((int)(seconds / 60)).ToString(), " min") : ($"{(int)(seconds / 3600)}:{(int)(seconds / 60) % 60:00}", " h");
+    static string Lasted(double seconds, bool exact = false)
     {
-        var hop = s % 5 < 0.8 ? Math.Abs(Math.Sin(s % 5 / 0.4 * Math.PI)) * 6 : 0;
-        var glance = s % 7 is > 4 and < 5 ? -5 : s % 7 is > 5 and < 5.8 ? 5 : 0;
-        Show(new(14, s > 1 && Blinking(s) ? 4 : 25, glance, 1, 1, 0, 11, 1, -hop + 2), step, Eyes.Open, Eyes.Open, 24);
+        var (count, unit) = exact ? Wait(seconds) : Span(seconds);
+        return count + unit;
     }
+    /// To the second at first: someone is being kept waiting.
+    static (string Count, string Unit) Wait(double seconds) => seconds < 60 ? (((int)seconds).ToString(), " s") : Span(seconds);
+    static string Ago(double seconds) => seconds < 60 ? "just now" : seconds < 6000 ? $"{(int)(seconds / 60)} min ago" : $"{(int)(seconds / 3600)} h ago";
 
-    void Done(double s, double step)
+    static uint Mix(uint a, uint b, double k)
     {
-        var bounce = s < 2.4 ? Math.Abs(Math.Sin(s / 0.4 * Math.PI)) * 7 * (1 - s / 2.4) : 0;
-        var t = s % 7;
-        var glad = s < 2.4 || t > 5.4;
-        var wink = !glad && t is > 3 and < 3.9;
-        Show(new(8, Blinking(s) ? 4 : 22, 0, 0, 0, 1, 33, 0, -bounce), step, glad ? Eyes.Glad : Eyes.Open, glad || wink ? Eyes.Glad : Eyes.Open, 20);
-        Confetti(s);
-        (int X, int Y)[] sparkles = [(30, 46), (208, 42), (42, 104), (200, 100), (20, 76), (222, 72)];
-        if (s > 3)
-            for (var i = 0; i < sparkles.Length; i++)
-            {
-                var r = (int)(Math.Sin((s * 0.35 + i * 0.37) % 1 * Math.PI * 2) * 7);
-                if (r > 0) Star(sparkles[i].X, sparkles[i].Y, r);
-            }
+        uint Part(int shift) => (uint)Math.Round((a >> shift & 255) + ((b >> shift & 255) - (double)(a >> shift & 255)) * k) << shift;
+        return 0xFF000000 | Part(16) | Part(8) | Part(0);
     }
-
-    void Star(int x, int y, int r)
-    {
-        for (var i = -r; i <= r; i++)
-        {
-            var w = (r - Math.Abs(i)) / 3; // four points, pinched at the waist
-            c.Rect(x + i, y - w, 1, w * 2 + 1);
-            c.Rect(x - w, y + i, w * 2 + 1, 1);
-        }
-    }
-
-    void Confetti(double s)
-    {
-        if (s > 4) return;
-        for (var i = 0; i < 56; i++)
-        {
-            double R(int n) => Math.Abs(Math.Sin(i * 12.9898 + n * 78.233) * 43758.5453) % 1;
-            var side = i % 2 == 0 ? 1 : -1;
-            var x = (side > 0 ? 0 : Canvas.W) + side * (10 + R(1) * 70) * (1 - Math.Exp(-s * 1.6)) * 1.25;
-            var y = 130 - (110 + R(2) * 110) * s + 95 * s * s;
-            if (y < Bar + 4 || y > Floor - 8 || (x is > 58 and < 178 && y is > 26 and < 116)) continue; // not over the face
-            var flip = (int)(s * 9 + i) % 3;
-            c.Rect(x, y, flip == 0 ? 2 : 5, flip == 1 ? 2 : 5);
-            if (i % 3 == 0 && flip == 2) c.Rect(x + 1, y + 1, 3, 3, false);
-        }
-    }
-
-    void Failed(double s, double step)
-    {
-        var shake = s < 0.6 ? Math.Sin(s * 45) * 5 * (1 - s / 0.6) : 0;
-        Show(new(8, 22, shake, 0, 0, -0.75, 27, 0, Math.Sin(s * 1.5) + 1), step, Eyes.Crossed, Eyes.Crossed, 30);
-        var t = s % 3.2; // a tear swells, then falls
-        double size = Math.Min(1, t / 0.9) * 4, y = 74 + (t > 0.9 ? (t - 0.9) * (t - 0.9) * 55 : 0);
-        if (size < 1.5 || y > Floor - 12) return;
-        c.Disc(178, y, size);
-        for (var i = 0; i < size * 2; i++) c.Rect(178 - (size * 2 - i) / 3, y - size * 0.6 - i, (int)Math.Max(1, (size * 2 - i) * 2 / 3), 1);
-        if (size > 3) c.Rect(176, y, 1, 2, false);
-    }
-
-    bool Asleep(double s, double step)
-    {
-        if (s > ToastersAfter) { pose = null; return Toasters(s - ToastersAfter); }
-        var breath = Math.Sin(s * 1.6);
-        Show(new(8, 4, 0, 0, 0, 0, 5, 0.5 + breath * 0.12, 14 + breath * 1.5), step, Eyes.Shut, Eyes.Shut, 6);
-        // A moon, and stars that come and go.
-        c.Disc(32, 32, 14);
-        c.Disc(38, 28, 12, false);
-        (int X, int Y)[] stars = [(66, 20), (20, 74), (104, 12), (46, 128), (212, 96), (164, 132), (142, 22), (14, 112)];
-        for (var i = 0; i < stars.Length; i++) Star(stars[i].X, stars[i].Y, Math.Sin(s * 1.1 + i * 2.1) > 0.3 ? 3 : 1);
-        for (var i = 0; i < 3; i++)
-        {
-            var p = (s / 5 + i / 3.0) % 1;
-            var size = 6 + (int)(p * 10);
-            double x = 180 + p * 36 + Math.Sin(p * 9) * 4, y = 50 - p * 44;
-            c.Rect(x, y, size, 2);
-            c.Rect(x, y + size - 2, size, 2);
-            c.Line(x + size - 1.5, y + 1.5, x + 1.5, y + size - 1.5, 2.6);
-        }
-        return true;
-    }
-
-    static readonly (int X, int Y, int Speed)[] Flight = [(0, 0, 30), (180, 24, 30), (84, 112, 30), (270, 140, 30), (200, 16, 38), (300, 80, 24)];
-    bool Toasters(double s)
-    {
-        for (var i = 0; i < Flight.Length; i++)
-        {
-            // Down and to the left, wrapping well outside the screen.
-            var x = (int)Math.Round(Wrap(Flight[i].X - s * Flight[i].Speed, 352) - 56);
-            var y = (int)Math.Round(Wrap(Flight[i].Y + s * Flight[i].Speed * 0.5, 224) - 44);
-            if (i > 3) { c.Sprite(Art.Toast, x, y); continue; }
-            c.Sprite(Art.Toaster, x, y);
-            var (dy, wing) = Art.Wings[new[] { 0, 1, 2, 1 }[(int)(s * 7 + i) % 4]];
-            // Cut a dark edge first so the wing reads against the body.
-            foreach (var (ex, ey) in new[] { (-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, 1), (-1, 1), (1, -1) }) c.Sprite(wing, x + 18 + ex, y + dy + ey, cutout: true);
-            c.Sprite(wing, x + 18, y + dy);
-        }
-        return true;
-    }
-    static double Wrap(double v, double n) => (v % n + n) % n;
 }
 
-/// Every scene as a picture, to look at changes without waiting for a session to fail.
+/// Every scene as a picture, to look at changes without waiting for a chat to fail.
 static class Shots
 {
     public static void Write(string folder)
     {
         Directory.CreateDirectory(folder);
-        static Session S(string project, Mood mood, string? reason = null) => new(project, project, mood, reason);
-        List<Session> work = [S("moonbase", Mood.Working)], done = [S("teapot", Mood.Done), S("moonbase", Mood.Working)];
-        List<Session> needs = [S("moonbase", Mood.Needs, "permission?"), S("teapot", Mood.Working)];
+        static Session S(string project, Mood mood, string name, double age, string? reason = null, string host = "", bool background = false) =>
+            new(project + name, project, mood, reason, name, age, host, background);
+        Session moonbase = S("moonbase", Mood.Working, "Airlock keeps beeping at night", 780), kite = S("kite", Mood.Working, "Tail length", 20, host: "mainframe");
+        Session lighthouse = S("lighthouse", Mood.Working, "Rotate the lamp schedule", 130, host: "attic"), teapot = S("teapot", Mood.Done, "Spout angle calculator", 2460);
+        Session paperclips = S("paperclips", Mood.Failed, "Count them all again", 300, "API error", "attic"), asks = S("moonbase", Mood.Needs, "Lunar rover parking", 45, "permission?");
+        Session orchard = S("orchard", Mood.Done, "Prune the apple notes", 4000, host: "mainframe");
+        Session longName = S("a-very-long-project-name", Mood.Done, "A title that goes on for rather longer than the panel is wide", 5400, background: true);
+        Session[] crowd = [.. new[] { "harbour", "ferry", "compass", "lantern" }.Select((name, i) => S(name, Mood.Working, "Night crossing, part " + (i + 1), 3700 - i * 900, host: i % 2 == 0 ? "" : "attic"))];
         (string, double, int, List<Session>)[] scenes =
         [
-            ("working", 1.2, 0, work),
-            ("working-tongue", 9.5, 0, work),
-            ("working-up", 19.5, 0, [S("moonbase", Mood.Working), S("teapot", Mood.Working), S("deskface", Mood.Working)]),
-            ("needs", 3.5, 0, needs),
-            ("needs-flash", 0.3, 0, [S("moonbase", Mood.Needs, "question?")]),
-            ("needs-full", 3.5, 2, [.. needs, S("a", Mood.Done), S("b", Mood.Failed), S("d", Mood.Working), S("e", Mood.Working), S("f", Mood.Working)]),
-            ("done", 1, 0, done),
-            ("done-long", 5, 0, [S("a-very-long-project-name", Mood.Done)]),
-            ("failed", 1.6, 1, [S("paperclips", Mood.Failed, "API error")]),
-            ("asleep", 3, 2, []),
-            ("toasters", 27.1, 0, []),
+            ("01-list", 0, 0, [moonbase, kite, paperclips, teapot]),
+            ("02-needs", 25, 1, [asks, moonbase, teapot]),
+            ("03-many", 0, 0, [moonbase, lighthouse, kite, paperclips, teapot, orchard, longName]),
+            ("04-alone", 0, 0, [moonbase]),
+            ("05-needs-moment", 3, 0, [asks, moonbase]),
+            ("06-done-moment", 1, 0, [teapot with { Age = 1 }, moonbase]),
+            ("07-failed-moment", 1, 0, [paperclips with { Age = 1 }]),
+            ("08-idle", 0, 0, []),
+            ("09-idle-down", 0, 4, []),
+            ("10-rest", 0, 1, [paperclips, teapot]),
+            ("11-rest-many", 0, 0, [paperclips, teapot, orchard, longName, S("kite", Mood.Done, "Tail length", 6500)]),
+            ("12-crowd", 0, 1, [moonbase, lighthouse, kite, .. crowd, paperclips, teapot, orchard]),
+            ("13-needs-two", 25, 0, [asks, S("teapot", Mood.Needs, "Which glaze", 200, "question?"), moonbase, lighthouse, teapot]),
+            ("14-swell", 0.7, 0, [asks]),
+            ("15-long", 3, 0, [S("a-very-long-project-name", Mood.Needs, "\u6771\u4eac\u306e\u5929\u6c17 and a title that goes on for rather longer than the panel is wide", 400, "permission?", "mainframe", true)]),
+            ("16-opened", 0, 0, [teapot with { Age = 1 }, moonbase]), // never seen at work: not news
+            ("17-untitled", 0, 0, [S("moonbase", Mood.Working, "", 5), S("teapot", Mood.Done, "", 70)]),
+            ("18-lead-two", 0, 0, [moonbase, paperclips, orchard]),
+            ("19-lead-lines", 0, 1, [moonbase, paperclips, teapot, orchard]),
+            ("20-two-wide", 0, 0, [moonbase, kite, teapot, orchard]),
+            ("21-three-wide", 0, 0, [moonbase, lighthouse, kite, teapot]),
+            ("22-two-lines", 0, 1, [moonbase, kite, paperclips, teapot, orchard, longName]),
+            ("23-band-two", 25, 1, [asks, moonbase, kite, paperclips, teapot]),
+            ("24-twelve", 0, 0, [moonbase, lighthouse, kite, .. crowd, .. crowd.Select(x => x with { Id = x.Id + "b", Project = x.Project + "-two" }), S("anchor", Mood.Working, "Chain length", 50)]),
+            ("25-both-over", 25, 0, [asks, moonbase, lighthouse, kite, .. crowd.Take(1), paperclips, teapot]),
+            ("26-crowd-one-ended", 0, 0, [moonbase, lighthouse, kite, .. crowd.Take(2), paperclips]),
         ];
         foreach (var (name, at, down, sessions) in scenes)
         {
-            var canvas = new Canvas();
-            var face = new Face();
-            var pixels = new uint[Canvas.W * Canvas.H];
-            var dark = false;
-            for (var i = 0; i <= at * 30; i++) dark = face.Draw(canvas, sessions, down, 100 + i / 30.0);
-            canvas.CopyTo(pixels, dark);
-            using var f = new BinaryWriter(File.Create(Path.Combine(folder, name + ".bmp")));
-            f.Write("BM"u8); f.Write(54 + pixels.Length * 4); f.Write(0); f.Write(54);
-            f.Write(40); f.Write(Canvas.W); f.Write(-Canvas.H); f.Write((short)1); f.Write((short)32);
-            for (var i = 0; i < 6; i++) f.Write(0);
-            foreach (var p in pixels) f.Write(p);
+            var face = new Face(3);
+            using var stage = new Stage(Surface.W, Surface.H);
+            // News is only what is seen to happen, so the ones that end were at work a moment before.
+            var away = new[] { "mainframe", "attic", "workshop-pi", "greenhouse" }.Take(down).ToList();
+            if (!name.EndsWith("opened")) face.Draw(sessions.Select(x => x.Mood == Mood.Needs || x.Age < 30 && x.Mood is Mood.Done or Mood.Failed ? x with { Mood = Mood.Working, Age = 720 } : x).ToList(), away, 999.9);
+            face.Draw(sessions, away, 1000);
+            stage.Step(face.Draw(sessions, away, 1000 + at), 999.2); // a moment at which a glint is on its way
+            stage.Save(Path.Combine(folder, name + ".png"));
         }
     }
 }
